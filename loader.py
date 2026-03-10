@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 from datetime import datetime
+from email import policy
+from email.parser import BytesParser
 from docx import Document
 import openpyxl
 
@@ -27,6 +29,14 @@ ENABLE_CATEGORY_SUGGESTION = True
 ENABLE_DESCRIPTION_SUMMARY = True
 ENABLE_FINANCIAL_PARSE = False
 
+# NEW: Conservative feature flags
+WRITE_MODE = "append"  # "append" or "overwrite_from_row_2"
+INCLUDE_DETAILS_UNDER_SUMMARY = True
+ENABLE_EMAIL_ATTACHMENT_PROCESSING = True
+ENABLE_MSG_PROCESSING = True
+ENABLE_EML_PROCESSING = True
+INCLUDE_CATEGORY_CONFIDENCE_LABEL = False
+
 # Automation add-ons
 MOVE_PROCESSED_FILES = True
 MOVE_DUPLICATES_TOO = True
@@ -34,7 +44,9 @@ PROCESSED_FOLDER_NAME = "processed"
 LOG_FILE_NAME = "risk_loader_log.csv"
 
 # Supported source files
-SUPPORTED_EXTENSIONS = {".docx", ".doc", ".pdf"}
+SUPPORTED_EXTENSIONS = {".docx", ".doc", ".pdf", ".msg", ".eml"}
+
+TARGET_WRITE_COLUMNS = [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 16, 17, 18]
 
 # -------------------------
 # Generic text helpers
@@ -481,6 +493,91 @@ def read_source_file(file_path: Path) -> dict:
 
     raise RuntimeError(f"Unsupported file type: {ext}")
 
+def _read_record_from_attachment_name_data(name: str, data: bytes) -> dict | None:
+    ext = Path(name).suffix.lower()
+    if ext not in {".docx", ".doc", ".pdf"}:
+        return None
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / name
+        tmp.write_bytes(data)
+        return read_source_file(tmp)
+
+def extract_records_from_eml(file_path: Path) -> list[tuple[dict, str]]:
+    out: list[tuple[dict, str]] = []
+    try:
+        msg = BytesParser(policy=policy.default).parsebytes(file_path.read_bytes())
+    except Exception as e:
+        raise RuntimeError(f"Could not parse .eml: {e}")
+
+    for part in msg.iter_attachments():
+        filename = part.get_filename() or ""
+        if not filename:
+            continue
+        ext = Path(filename).suffix.lower()
+        if ext not in {".docx", ".doc", ".pdf"}:
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        rec = _read_record_from_attachment_name_data(filename, payload)
+        if rec:
+            out.append((rec, f"{file_path.name} :: {filename}"))
+    return out
+
+def extract_records_from_msg(file_path: Path) -> list[tuple[dict, str]]:
+    out: list[tuple[dict, str]] = []
+    try:
+        import extract_msg  # type: ignore
+    except Exception as e:
+        raise RuntimeError(f".msg support unavailable (install extract-msg). {e}")
+
+    try:
+        msg = extract_msg.Message(str(file_path))
+        for att in msg.attachments:
+            long_name = getattr(att, "longFilename", "") or getattr(att, "filename", "") or ""
+            filename = long_name or "attachment.bin"
+            ext = Path(filename).suffix.lower()
+            if ext not in {".docx", ".doc", ".pdf"}:
+                continue
+
+            data = None
+            if hasattr(att, "data"):
+                data = att.data
+            elif hasattr(att, "_data"):
+                data = att._data
+
+            if not data:
+                continue
+
+            rec = _read_record_from_attachment_name_data(filename, data)
+            if rec:
+                out.append((rec, f"{file_path.name} :: {filename}"))
+    except Exception as e:
+        raise RuntimeError(f"Could not parse .msg attachments: {e}")
+
+    return out
+
+def extract_records_from_source(file_path: Path) -> list[tuple[dict, str]]:
+    ext = file_path.suffix.lower()
+    if ext in {".docx", ".doc", ".pdf"}:
+        return [(read_source_file(file_path), file_path.name)]
+
+    if not ENABLE_EMAIL_ATTACHMENT_PROCESSING:
+        raise RuntimeError(f"Email attachment processing disabled for {file_path.name}")
+
+    if ext == ".msg":
+        if not ENABLE_MSG_PROCESSING:
+            return []
+        return extract_records_from_msg(file_path)
+
+    if ext == ".eml":
+        if not ENABLE_EML_PROCESSING:
+            return []
+        return extract_records_from_eml(file_path)
+
+    raise RuntimeError(f"Unsupported file type: {ext}")
+
 # -------------------------
 # Taxonomy parsing + category suggestion
 # -------------------------
@@ -571,6 +668,120 @@ def suggest_categories(text_blob: str, categories: list[str], top_n: int = 3) ->
     scores.sort(reverse=True, key=lambda x: x[0])
     return [c for _, c in scores[:top_n]]
 
+def _base_category_score(text_blob: str, categories: list[str], top_n: int = 3) -> list[tuple[int, str]]:
+    t = normalize(text_blob).lower()
+    if not t or not categories:
+        return []
+
+    keyword_boosts = {
+        "information security": ["unauthorised", "access", "breach", "malware", "phishing", "credentials"],
+        "technology": ["system", "server", "application", "interface", "api", "downtime", "incident", "failure", "outage"],
+        "data": ["data", "integrity", "accuracy", "completeness", "records", "privacy"],
+        "regulatory": ["rbz", "regulator", "compliance", "policy", "audit", "sanction"],
+        "financial crime": ["fraud", "theft", "bribery", "corruption", "laundering"],
+        "process": ["process", "procedure", "workflow", "reconciliation", "settlement", "approval"],
+        "customer service": ["customer", "complaint", "service", "merchant", "client", "reputation"],
+        "business resilience": ["resilience", "continuity", "disruption", "unavailable"],
+    }
+
+    scores = []
+    for cat in categories:
+        cat_l = cat.lower().strip()
+        score = 0
+        words = [w for w in re.split(r"\W+", cat_l) if w]
+        for w in words:
+            if len(w) >= 4 and w in t:
+                score += 2
+
+        for bucket, kws in keyword_boosts.items():
+            if bucket in cat_l:
+                for kw in kws:
+                    if kw in t:
+                        score += 1
+        if score > 0:
+            scores.append((score, cat))
+
+    scores.sort(reverse=True, key=lambda x: x[0])
+    return scores[:top_n]
+
+def suggest_categories_enhanced(record: dict, categories: list[str], top_n: int = 3) -> list[dict]:
+    fields = {
+        "risk_name": (record.get("risk_name", ""), 5),
+        "description": (record.get("description", ""), 3),
+        "causes": (record.get("causes", ""), 2),
+        "impact": (record.get("impact", ""), 3),
+        "remedial_actions": (record.get("remedial_actions", ""), 1),
+    }
+
+    synonyms = {
+        "cyber": ["malware", "phishing", "ransomware", "credential", "hacked", "breach"],
+        "ict": ["system", "application", "infrastructure", "server", "network", "downtime", "outage"],
+        "operations": ["process", "workflow", "manual", "reconciliation", "settlement", "processing"],
+        "fraud": ["fraud", "forgery", "scam", "social engineering", "impersonation"],
+        "privacy": ["privacy", "pii", "personal data", "confidential", "data leak"],
+        "regulatory": ["regulatory", "compliance", "rbz", "sanction", "policy breach", "audit"],
+        "access control": ["access", "unauthorised", "unauthorized", "privilege", "segregation of duties"],
+        "data": ["data", "integrity", "quality", "accuracy", "completeness", "duplicate"],
+    }
+    phrase_weights = {
+        "service outage": 4,
+        "processing failure": 4,
+        "access control": 4,
+        "data breach": 5,
+        "data quality": 3,
+        "reconciliation break": 4,
+        "regulatory breach": 4,
+    }
+
+    scores: dict[str, float] = {c: 0.0 for c in categories}
+    lowered_fields = {k: normalize(v).lower() for k, (v, _) in fields.items()}
+
+    for cat in categories:
+        cat_l = cat.lower()
+        for fname, (txt, weight) in fields.items():
+            lt = lowered_fields[fname]
+            if not lt:
+                continue
+
+            for w in [x for x in re.split(r"\W+", cat_l) if len(x) >= 4]:
+                if w in lt:
+                    scores[cat] += 1.5 * weight
+
+            for phrase, pwt in phrase_weights.items():
+                if phrase in lt and any(tok in cat_l for tok in phrase.split()):
+                    scores[cat] += pwt * weight
+
+            for syn_key, syn_terms in synonyms.items():
+                if syn_key in cat_l:
+                    for term in syn_terms:
+                        if term in lt:
+                            scores[cat] += 1.2 * weight
+
+    combined_blob = " ".join([v for v, _ in fields.values()])
+    fallback_scores = _base_category_score(combined_blob, categories, top_n=len(categories))
+    for score, cat in fallback_scores:
+        scores[cat] += score
+
+    ranked = [(sc, cat) for cat, sc in scores.items() if sc > 0]
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    top = ranked[:top_n]
+    if not top:
+        basic = suggest_categories(combined_blob, categories, top_n=top_n)
+        return [{"category": c, "score": 0.0, "confidence": "Low"} for c in basic]
+
+    best = top[0][0] if top else 1.0
+    out = []
+    for sc, cat in top:
+        ratio = sc / best if best else 0
+        if ratio >= 0.8:
+            conf = "High"
+        elif ratio >= 0.5:
+            conf = "Medium"
+        else:
+            conf = "Low"
+        out.append({"category": cat, "score": round(sc, 2), "confidence": conf})
+    return out
+
 # -------------------------
 # Summary helper
 # -------------------------
@@ -590,7 +801,7 @@ def to_third_person(text: str) -> str:
     t = re.sub(r"\bI\b", "The reporter", t)
     return t
 
-def summarize_description(description: str, impact: str) -> str:
+def summarize_description_legacy(description: str, impact: str) -> str:
     sents = sentence_split(description)
     if not sents:
         return ""
@@ -612,6 +823,54 @@ def summarize_description(description: str, impact: str) -> str:
             summary = f"{summary} Impact: {impact_sents[0]}"
 
     return summary.strip()
+
+def _to_past_tense_hint(text: str) -> str:
+    s = normalize(text)
+    if not s:
+        return ""
+    replacements = {
+        " is ": " was ",
+        " are ": " were ",
+        " has ": " had ",
+        " have ": " had ",
+        " fail ": " failed ",
+        " fails ": " failed ",
+        " identify ": " identified ",
+        " identifies ": " identified ",
+        " occur ": " occurred ",
+        " occurs ": " occurred ",
+    }
+    padded = f" {s} "
+    for k, v in replacements.items():
+        padded = padded.replace(k, v)
+    return normalize(padded)
+
+def summarize_description(description: str, impact: str) -> str:
+    """Improved readable risk-register summary with safe fallback to legacy behaviour."""
+    try:
+        desc = normalize(description)
+        imp = normalize(impact)
+        if not desc:
+            return ""
+
+        sents = sentence_split(desc)
+        lead = sents[0] if sents else desc
+        lead = to_third_person(lead)
+        lead = _to_past_tense_hint(lead)
+
+        if lead and not re.match(r"^(The bank|An incident|A processing failure)", lead, flags=re.I):
+            if any(k in lead.lower() for k in ["system", "processing", "reconciliation", "access", "data"]):
+                lead = f"A processing failure was identified: {lead}"
+            else:
+                lead = f"An incident occurred: {lead}"
+
+        if imp:
+            imp_sents = sentence_split(to_third_person(_to_past_tense_hint(imp)))
+            if imp_sents:
+                return f"{lead} Impact was noted as {imp_sents[0]}".strip()
+        return lead.strip()
+    except Exception:
+        return summarize_description_legacy(description, impact)
 
 # -------------------------
 # Financial parsing
@@ -730,6 +989,61 @@ def get_next_id(ws) -> int:
             last_id = v
     return last_id + 1
 
+def clear_target_columns_from_row_2(ws) -> None:
+    if ws.max_row < 2:
+        return
+    for r in range(2, ws.max_row + 1):
+        for c in TARGET_WRITE_COLUMNS:
+            ws.cell(r, c).value = None
+
+def _write_record_to_row(ws, row_idx: int, new_id: int, record: dict, default_owner: str = "", taxonomy_categories: list[str] | None = None) -> None:
+    taxonomy_categories = taxonomy_categories or []
+
+    ws.cell(row_idx, 1).value = new_id
+    ws.cell(row_idx, 2).value = record["report_date"] or datetime.today()
+    ws.cell(row_idx, 3).value = default_owner
+    ws.cell(row_idx, 4).value = record["risk_name"]
+
+    narrative_parts = []
+    if record["description"]:
+        narrative_parts.append(record["description"])
+    if record["causes"]:
+        narrative_parts.append(f"Cause: {record['causes']}")
+    if record["impact"]:
+        narrative_parts.append(f"Impact: {record['impact']}")
+    details = "\n\n".join(narrative_parts).strip()
+
+    if ENABLE_DESCRIPTION_SUMMARY:
+        summary = summarize_description(record["description"], record["impact"])
+        if summary:
+            if INCLUDE_DETAILS_UNDER_SUMMARY and details:
+                ws.cell(row_idx, 5).value = f"{summary}\n\nDetails:\n{details}"
+            else:
+                ws.cell(row_idx, 5).value = summary
+        else:
+            ws.cell(row_idx, 5).value = details
+    else:
+        ws.cell(row_idx, 5).value = details
+
+    if ENABLE_CATEGORY_SUGGESTION and taxonomy_categories:
+        picks = suggest_categories_enhanced(record, taxonomy_categories, top_n=3)
+        for i, pick in enumerate(picks[:3]):
+            val = pick["category"]
+            if INCLUDE_CATEGORY_CONFIDENCE_LABEL:
+                val = f"{val} ({pick['confidence']})"
+            ws.cell(row_idx, 6 + i).value = val
+
+    if ENABLE_FINANCIAL_PARSE:
+        gross = choose_gross_amount(record.get("description", ""), record.get("impact", ""))
+        if gross:
+            cur, amt = gross
+            ws.cell(row_idx, 11).value = f"Gross loss (parsed) [{cur}]"
+            ws.cell(row_idx, 12).value = amt
+
+    ws.cell(row_idx, 16).value = record["remedial_actions"]
+    ws.cell(row_idx, 17).value = "Open"
+    ws.cell(row_idx, 18).value = record["lessons"]
+
 def append_to_excel(excel_path: str, record: dict, default_owner: str = "", taxonomy_categories: list[str] | None = None) -> int:
     taxonomy_categories = taxonomy_categories or []
 
@@ -739,54 +1053,27 @@ def append_to_excel(excel_path: str, record: dict, default_owner: str = "", taxo
     new_id = get_next_id(ws)
     next_row = ws.max_row + 1
 
-    ws.cell(next_row, 1).value = new_id
-    ws.cell(next_row, 2).value = record["report_date"] or datetime.today()
-    ws.cell(next_row, 3).value = default_owner
-    ws.cell(next_row, 4).value = record["risk_name"]
-
-    narrative_parts = []
-    if record["description"]:
-        narrative_parts.append(record["description"])
-    if record["causes"]:
-        narrative_parts.append(f"Cause: {record['causes']}")
-    if record["impact"]:
-        narrative_parts.append(f"Impact: {record['impact']}")
-
-    details = "\n\n".join(narrative_parts).strip()
-
-    if ENABLE_DESCRIPTION_SUMMARY:
-        summary = summarize_description(record["description"], record["impact"])
-        if summary:
-            ws.cell(next_row, 5).value = f"{summary}\n\nDetails:\n{details}" if details else summary
-        else:
-            ws.cell(next_row, 5).value = details
-    else:
-        ws.cell(next_row, 5).value = details
-
-    if ENABLE_CATEGORY_SUGGESTION and taxonomy_categories:
-        blob = " ".join([
-            record.get("risk_name", ""),
-            record.get("description", ""),
-            record.get("causes", ""),
-            record.get("impact", ""),
-        ])
-        picks = suggest_categories(blob, taxonomy_categories, top_n=3)
-        for i, cat in enumerate(picks[:3]):
-            ws.cell(next_row, 6 + i).value = cat
-
-    if ENABLE_FINANCIAL_PARSE:
-        gross = choose_gross_amount(record.get("description", ""), record.get("impact", ""))
-        if gross:
-            cur, amt = gross
-            ws.cell(next_row, 11).value = f"Gross loss (parsed) [{cur}]"
-            ws.cell(next_row, 12).value = amt
-
-    ws.cell(next_row, 16).value = record["remedial_actions"]
-    ws.cell(next_row, 17).value = "Open"
-    ws.cell(next_row, 18).value = record["lessons"]
+    _write_record_to_row(ws, next_row, new_id, record, default_owner, taxonomy_categories)
 
     wb.save(excel_path)
     return next_row
+
+def overwrite_from_row_2(excel_path: str, records: list[dict], default_owner: str = "", taxonomy_categories: list[str] | None = None) -> list[int]:
+    taxonomy_categories = taxonomy_categories or []
+    wb = openpyxl.load_workbook(excel_path)
+    ws = wb[SHEET_NAME]
+
+    clear_target_columns_from_row_2(ws)
+    start_id = get_next_id(ws)
+    row = 2
+    rows_written = []
+    for i, rec in enumerate(records):
+        _write_record_to_row(ws, row, start_id + i, rec, default_owner, taxonomy_categories)
+        rows_written.append(row)
+        row += 1
+
+    wb.save(excel_path)
+    return rows_written
 
 def safe_move(src: Path, dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -812,6 +1099,9 @@ def safe_move(src: Path, dest_dir: Path) -> Path:
 # -------------------------
 
 def main():
+    if WRITE_MODE not in {"append", "overwrite_from_row_2"}:
+        raise ValueError("WRITE_MODE must be 'append' or 'overwrite_from_row_2'")
+
     folder = Path(INPUT_FOLDER)
     files = sorted([p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS])
 
@@ -821,6 +1111,7 @@ def main():
 
     app_dir = get_app_dir()
     log_path = app_dir / LOG_FILE_NAME
+    init_log_file(log_path)
 
     processed_dir = folder / PROCESSED_FOLDER_NAME
 
@@ -831,57 +1122,92 @@ def main():
             print("Category suggestion enabled, but taxonomy categories could not be loaded. Categories will be left blank.")
 
     existing_keys = build_existing_keys(EXCEL_REGISTER_PATH)
+    pending_for_overwrite: list[tuple[dict, str, Path]] = []
+    batch_keys = set()
 
     for f in files:
         try:
-            rec = read_source_file(f)
-
-            missing = []
-            if not rec.get("risk_name"):
-                missing.append("risk_name")
-            if not rec.get("description"):
-                missing.append("description")
-
-            if missing:
-                msg = f"Missing: {', '.join(missing)}"
-                print(f"Skipping {f.name} because {msg}")
-                log_event(log_path, f.name, "SKIPPED", msg, rec)
+            extracted = extract_records_from_source(f)
+            if not extracted:
+                log_event(log_path, f.name, "SKIPPED", "No supported attachments found")
                 continue
 
-            if is_duplicate(rec, existing_keys):
-                msg = "Duplicate detected (risk name + report date). Not loaded."
-                print(f"Skipping duplicate: {f.name}")
-                log_event(log_path, f.name, "DUPLICATE", msg, rec)
+            any_loaded = False
+            any_duplicate = False
+            for rec, source_name in extracted:
+                missing = []
+                if not rec.get("risk_name"):
+                    missing.append("risk_name")
+                if not rec.get("description"):
+                    missing.append("description")
 
-                if MOVE_PROCESSED_FILES and MOVE_DUPLICATES_TOO:
-                    moved_to = safe_move(f, processed_dir)
-                    log_event(log_path, moved_to.name, "MOVED", "Duplicate moved to processed folder", rec)
-                continue
+                if missing:
+                    msg = f"Missing: {', '.join(missing)}"
+                    print(f"Skipping {source_name} because {msg}")
+                    log_event(log_path, source_name, "SKIPPED", msg, rec)
+                    continue
 
-            row_written = append_to_excel(
-                EXCEL_REGISTER_PATH,
-                rec,
-                default_owner="",
-                taxonomy_categories=taxonomy_categories
-            )
+                if WRITE_MODE == "append":
+                    duplicate_hit = is_duplicate(rec, existing_keys)
+                else:
+                    name_key = normalize_key(rec.get("risk_name", ""))
+                    dt = rec.get("report_date")
+                    dt_key = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else ""
+                    duplicate_hit = bool(name_key and dt_key and (name_key, dt_key) in batch_keys)
 
-            dt_key = rec["report_date"].strftime("%Y-%m-%d") if rec.get("report_date") else ""
-            name_key = normalize_key(rec.get("risk_name", ""))
-            if name_key and dt_key:
-                existing_keys.add((name_key, dt_key))
+                if duplicate_hit:
+                    msg = "Duplicate detected (risk name + report date). Not loaded."
+                    print(f"Skipping duplicate: {source_name}")
+                    log_event(log_path, source_name, "DUPLICATE", msg, rec)
+                    any_duplicate = True
+                    continue
 
-            if MOVE_PROCESSED_FILES:
+                if WRITE_MODE == "append":
+                    row_written = append_to_excel(
+                        EXCEL_REGISTER_PATH,
+                        rec,
+                        default_owner="",
+                        taxonomy_categories=taxonomy_categories
+                    )
+
+                    dt_key = rec["report_date"].strftime("%Y-%m-%d") if rec.get("report_date") else ""
+                    name_key = normalize_key(rec.get("risk_name", ""))
+                    if name_key and dt_key:
+                        existing_keys.add((name_key, dt_key))
+
+                    print(f"Loaded: {source_name} -> row {row_written}")
+                    log_event(log_path, source_name, "LOADED", "Loaded successfully", rec, excel_row=row_written)
+                else:
+                    pending_for_overwrite.append((rec, source_name, f))
+                    dt_key = rec["report_date"].strftime("%Y-%m-%d") if rec.get("report_date") else ""
+                    name_key = normalize_key(rec.get("risk_name", ""))
+                    if name_key and dt_key:
+                        batch_keys.add((name_key, dt_key))
+                any_loaded = True
+
+            if MOVE_PROCESSED_FILES and any_loaded:
                 moved_to = safe_move(f, processed_dir)
-                print(f"Loaded: {moved_to.name} -> row {row_written}")
-                log_event(log_path, moved_to.name, "LOADED", "Loaded successfully and moved to processed folder", rec, excel_row=row_written)
-            else:
-                print(f"Loaded: {f.name} -> row {row_written}")
-                log_event(log_path, f.name, "LOADED", "Loaded successfully", rec, excel_row=row_written)
+                log_event(log_path, moved_to.name, "MOVED", "Moved to processed folder")
+            elif MOVE_PROCESSED_FILES and MOVE_DUPLICATES_TOO and any_duplicate:
+                moved_to = safe_move(f, processed_dir)
+                log_event(log_path, moved_to.name, "MOVED", "Duplicate moved to processed folder")
 
         except Exception as e:
             msg = f"{type(e).__name__}: {e}"
             print(f"ERROR processing {f.name}: {msg}")
             log_event(log_path, f.name, "ERROR", msg, None)
+
+    if WRITE_MODE == "overwrite_from_row_2" and pending_for_overwrite:
+        records = [r for r, _, _ in pending_for_overwrite]
+        rows = overwrite_from_row_2(
+            EXCEL_REGISTER_PATH,
+            records,
+            default_owner="",
+            taxonomy_categories=taxonomy_categories,
+        )
+        for (_, source_name, _), row in zip(pending_for_overwrite, rows):
+            print(f"Loaded: {source_name} -> row {row}")
+            log_event(log_path, source_name, "LOADED", "Loaded successfully (overwrite mode)", excel_row=row)
 
 if __name__ == "__main__":
     main()
